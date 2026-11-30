@@ -6,6 +6,8 @@ import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessageChunk
+from langgraph.checkpoint.memory import InMemorySaver
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 
@@ -13,6 +15,7 @@ from app.models.docModel import Document  # noqa: F401
 from app.models.llm import LLMCall
 from database.database import get_session
 from main import app
+from utils.graph import build_graph
 from utils.llm import generate
 
 # In-memory SQLite database for testing
@@ -41,16 +44,19 @@ def client(
         yield test_session
 
     app.dependency_overrides[get_session] = override_get_session
-    monkeypatch.setattr("utils.llm.engine", test_engine)
+    monkeypatch.setattr("database.database.engine", test_engine)
+    monkeypatch.setattr("utils.llm.db.engine", test_engine)
+    app.state.graph = build_graph(InMemorySaver())
     test_client = TestClient(app)
     yield test_client
     test_client.close()
+    app.state.graph = None
     app.dependency_overrides.clear()
 
 
 @pytest.fixture(autouse=True)
 def mock_retriever_search():
-    with patch("utils.llm.search", new_callable=AsyncMock) as mock_search:
+    with patch("utils.graph.search", new_callable=AsyncMock) as mock_search:
         mock_search.return_value = [
             {"text": "Python is a high-level language.", "filename": "python_guide.pdf", "page": 1, "score": 0.95},
             {"text": "Python supports multiple paradigms.", "filename": "python_guide.pdf", "page": 2, "score": 0.90},
@@ -60,7 +66,7 @@ def mock_retriever_search():
 
 @pytest.fixture(autouse=True)
 def mock_detect_with_both():
-    with patch("utils.llm.detect_with_both", new_callable=AsyncMock) as mock_detect:
+    with patch("utils.graph.detect_with_both", new_callable=AsyncMock) as mock_detect:
         mock_detect.return_value = {
             "query": "test query",
             "svm": "benign",
@@ -72,9 +78,9 @@ def mock_detect_with_both():
         yield mock_detect
 
 
-class MockChunk:
+class MockChunk(AIMessageChunk):
     def __init__(self, content: str, input_tokens: int = 5, output_tokens: int = 5):
-        self.content = content
+        super().__init__(content=content)
         self.usage_metadata = {
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
@@ -135,10 +141,14 @@ def test_ask_rate_limit_429(mock_get_llm, mock_sleep, client: TestClient):
             response = client.post("/ask", json=payload)
             _ = response.text
         except Exception:  # noqa: TRY203
-            raise           
+            raise
         else:
             async def run():
-                async for _ in generate(question=payload["question"], provider=payload["provider"]):
+                async for _ in generate(
+                    question=payload["question"],
+                    provider=payload["provider"],
+                    graph=app.state.graph,
+                ):
                     pass
             asyncio.run(run())
 
@@ -162,7 +172,11 @@ def test_ask_timeout(mock_get_llm, mock_sleep, client: TestClient):
             raise
         else:
             async def run():
-                async for _ in generate(question=payload["question"], provider=payload["provider"]):
+                async for _ in generate(
+                    question=payload["question"],
+                    provider=payload["provider"],
+                    graph=app.state.graph,
+                ):
                     pass
             asyncio.run(run())
 
@@ -199,11 +213,17 @@ def test_page_endpoint(client: TestClient):
 
 # 7. Test direct generate() yields token and saved events without raw pages/filename events
 def test_generate_events(monkeypatch: pytest.MonkeyPatch, test_session: Session):
-    monkeypatch.setattr("utils.llm.engine", test_engine)
+    monkeypatch.setattr("database.database.engine", test_engine)
+    monkeypatch.setattr("utils.llm.db.engine", test_engine)
+    graph = build_graph(InMemorySaver())
     with patch("utils.llm.get_llm", return_value=MockLLM()):
         async def run():
             events = []
-            async for ev in generate(question="What is Python?", provider="Ollama"):
+            async for ev in generate(
+                question="What is Python?",
+                provider="Ollama",
+                graph=graph,
+            ):
                 events.append(ev)
             return "".join(events)
 
@@ -250,7 +270,9 @@ def test_ask_missing_chunk_metadata(mock_get_llm, client: TestClient, mock_retri
 
 # 10. Test prompt formatting includes filename and page number for LLM context
 def test_generate_prompt_contains_filename_and_pages(monkeypatch: pytest.MonkeyPatch, test_session: Session):
-    monkeypatch.setattr("utils.llm.engine", test_engine)
+    monkeypatch.setattr("database.database.engine", test_engine)
+    monkeypatch.setattr("utils.llm.db.engine", test_engine)
+    graph = build_graph(InMemorySaver())
     captured_messages = []
 
     class CapturingLLM:
@@ -261,7 +283,11 @@ def test_generate_prompt_contains_filename_and_pages(monkeypatch: pytest.MonkeyP
     with patch("utils.llm.get_llm", return_value=CapturingLLM()):
         async def run():
             events = []
-            async for ev in generate(question="What is Python?", provider="Ollama"):
+            async for ev in generate(
+                question="What is Python?",
+                provider="Ollama",
+                graph=graph,
+            ):
                 events.append(ev)
             return "".join(events)
 
@@ -272,9 +298,10 @@ def test_generate_prompt_contains_filename_and_pages(monkeypatch: pytest.MonkeyP
 
     # Verify system prompt instructs LLM on filename, page, and 'I don't know' rules
     system_prompt_text = system_msg.content
-    assert "I don't know." in system_prompt_text
-    assert "show the source filename and page number" in system_prompt_text
-    assert "If and only if the response is successful" in system_prompt_text
+    assert "I don't know" in system_prompt_text
+    assert "source filename" in system_prompt_text
+    assert "page number" in system_prompt_text
+    assert "If the answer exists" in system_prompt_text
 
     # Verify user prompt contains filenames and page numbers of retrieved chunks
     user_prompt_text = user_msg.content
@@ -296,18 +323,25 @@ def test_ask_retrieval_failure(mock_sleep, client: TestClient, mock_retriever_se
 
 # 11. Test direct generate() raises on retrieval failure
 @patch("utils.retry.asyncio.sleep", new_callable=AsyncMock)
-def test_generate_retrieval_failure_raises(mock_sleep, mock_retriever_search):
+def test_generate_retrieval_failure_raises(mock_sleep, mock_retriever_search, test_session: Session, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("database.database.engine", test_engine)
+    monkeypatch.setattr("utils.llm.db.engine", test_engine)
     mock_retriever_search.side_effect = RuntimeError("Vector store unreachable")
+    graph = build_graph(InMemorySaver())
 
     async def run():
-        async for _ in generate(question="What is Python?", provider="Ollama"):
+        async for _ in generate(
+            question="What is Python?",
+            provider="Ollama",
+            graph=graph,
+        ):
             pass
 
     with pytest.raises((RuntimeError, AttributeError)):
         asyncio.run(run())
 
 
-# 12. Test ML model detects jailbreak: yields "I don't know." and skips LLM
+# 12. Test ML model detects jailbreak: yields approval prompt + interrupt and skips LLM
 @patch("utils.llm.get_llm")
 def test_ask_ml_jailbreak_detected_yields_idk(mock_get_llm, client: TestClient, test_session: Session, mock_detect_with_both):
     mock_detect_with_both.return_value = {
@@ -323,8 +357,9 @@ def test_ask_ml_jailbreak_detected_yields_idk(mock_get_llm, client: TestClient, 
 
     assert response.status_code == 200
     assert "event: token" in response.text
-    assert 'data: {"text": "I don\'t know."}' in response.text
+    assert "I don't know. Are you willing to generate ticket" in response.text
     assert "event: saved" in response.text
+    assert "event: interrupt" in response.text
 
     # Verify LLM was NOT called
     mock_get_llm.assert_not_called()
@@ -332,13 +367,15 @@ def test_ask_ml_jailbreak_detected_yields_idk(mock_get_llm, client: TestClient, 
     # Verify call saved to database with zero token cost
     saved_calls = test_session.exec(select(LLMCall)).all()
     assert len(saved_calls) == 1
-    assert saved_calls[0].output == "I don't know."
+    assert saved_calls[0].output == "I don't know. Are you willing to generate ticket"
     assert saved_calls[0].cost_usd == 0.0
 
 
 # 13. Test direct generate() with ML jailbreak detection
 def test_generate_ml_jailbreak_yields_idk(mock_detect_with_both, monkeypatch: pytest.MonkeyPatch, test_session: Session):
-    monkeypatch.setattr("utils.llm.engine", test_engine)
+    monkeypatch.setattr("database.database.engine", test_engine)
+    monkeypatch.setattr("utils.llm.db.engine", test_engine)
+    graph = build_graph(InMemorySaver())
     mock_detect_with_both.return_value = {
         "query": "test attack",
         "svm": "jailbreak",
@@ -350,17 +387,22 @@ def test_generate_ml_jailbreak_yields_idk(mock_detect_with_both, monkeypatch: py
 
     async def run():
         events = []
-        async for ev in generate(question="attack query", provider="Ollama"):
+        async for ev in generate(
+            question="attack query",
+            provider="Ollama",
+            graph=graph,
+        ):
             events.append(ev)
         return "".join(events)
 
     output = asyncio.run(run())
     assert "event: token" in output
-    assert 'data: {"text": "I don\'t know."}' in output
+    assert "I don't know. Are you willing to generate ticket" in output
     assert "event: saved" in output
+    assert "event: interrupt" in output
 
 
-# 14. Test ML model classification exception fallback to "I don't know."
+# 14. Test ML model classification exception fallback to ticket approval prompt
 @patch("utils.llm.get_llm")
 def test_ask_ml_classifier_error_fallback(mock_get_llm, client: TestClient, test_session: Session, mock_detect_with_both):
     mock_detect_with_both.side_effect = RuntimeError("Classification error")
@@ -368,7 +410,8 @@ def test_ask_ml_classifier_error_fallback(mock_get_llm, client: TestClient, test
     response = client.post("/ask", json=payload)
 
     assert response.status_code == 200
-    assert 'data: {"text": "I don\'t know."}' in response.text
+    assert "I don't know. Are you willing to generate ticket" in response.text
     assert "event: saved" in response.text
+    assert "event: interrupt" in response.text
     mock_get_llm.assert_not_called()
 

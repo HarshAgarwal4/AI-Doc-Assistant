@@ -1,5 +1,5 @@
-
 from mcp.server.fastmcp import FastMCP
+
 from utils.retriever import search
 
 mcp = FastMCP(

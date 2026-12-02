@@ -19,7 +19,8 @@ class TicketModel(SQLModel, table=True):
         sa_column=Column(
             ForeignKey('llm_calls.id' , ondelete='CASCADE'),
             nullable=False,
-            index=True
+            index=True,
+            unique=True
         )
     )
 

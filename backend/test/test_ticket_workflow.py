@@ -393,12 +393,10 @@ def test_get_tickets_alias_endpoint(client: TestClient, setup_db: Session):
 
 def test_ticket_status_types(client: TestClient, setup_db: Session):
     session = setup_db
-    call = LLMCall(provider="Ollama", model_name="llama3.2", input="Status test")
-    session.add(call)
-    session.commit()
-    session.refresh(call)
-
     for st in ["pending", "resolved", "closed"]:
+        call = LLMCall(provider="Ollama", model_name="llama3.2", input=f"Status test {st}")
+        session.add(call)
+        session.flush()
         session.add(TicketModel(resp_id=call.id, query=f"Query {st}", description=f"Desc {st}", status=st))
     session.commit()
 

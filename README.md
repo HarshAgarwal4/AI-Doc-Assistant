@@ -113,6 +113,10 @@ A high-performance document management API built with **FastAPI, Pydantic v2, SQ
   - **Ticket Retrieval API (`GET /ticket` & `GET /tickets`):** Returns all logged support tickets with query details, reasons, resolution status (`pending`, `resolved`, `closed`), and timestamps.
   - **Duplicate Prevention:** Idempotent `save_ticket` creation prevents duplicate records for the same LLM call response ID.
 
+- **Model Context Protocol (MCP) Server (`mcp_server.py`):**
+  - **FastMCP Integration:** Exposes the `AI-DOC_ASSISTANT_MCP` server (`json_response=True`) over `stdio` transport (`mcp.run(transport="stdio")`).
+  - **Semantic Search Tool (`search_tool`):** Exposes `search_tool(q: str, k: int = 5)` backed by `utils.retriever.search` so MCP-compatible AI clients can query indexed document chunks directly.
+
 ## 📁 Project Structure
 
 ```text
@@ -131,6 +135,7 @@ AI Doc Assistant/
     ├── pyproject.toml
     ├── uv.lock
     ├── main.py
+    ├── mcp_server.py
     ├── linear_svm_model.pkl
     ├── naive_bayes_model.pkl
     ├── tfidf_vectorizer.pkl
@@ -183,6 +188,7 @@ AI Doc Assistant/
     │   ├── test_retriever.py
     │   ├── test_ask.py
     │   ├── test_graph_hitl.py
+    │   ├── test_mcp.py
     │   ├── test_prompt_parser.py
     │   ├── test_resume.py
     │   ├── test_feedback.py
@@ -544,7 +550,7 @@ These hostnames refer to different network environments. The Compose configurati
 
 ## 🧪 Running Tests
 
-Run the full test suite (97 test cases across 9 test suites) from the `backend/` directory:
+Run the full test suite (105 test cases across 10 test suites) from the `backend/` directory:
 
 ```bash
 uv run pytest test/ -v
@@ -555,17 +561,19 @@ To run an individual test suite:
 ```bash
 uv run pytest test/test_graph_hitl.py -v
 uv run pytest test/test_ticket_workflow.py -v
+uv run pytest test/test_mcp.py -v
 uv run pytest test/test_ask.py -v
 uv run pytest test/test_feedback.py -v
 ```
 
 Tests use an in-memory SQLite database via StaticPool (and `InMemorySaver` for graph tests), executing completely isolated without requiring a live PostgreSQL instance.
 
-### Test Suites Breakdown (97 Tests across 9 Suites)
+### Test Suites Breakdown (105 Tests across 10 Suites)
 
 - **`test_ask.py` (15 tests):** LangGraph SSE streaming (`token`, `saved`, `interrupt`), LLM rate-limit (429) & timeout retries, input validation, citation prompt formats, and ML adversarial prompt detection.
 - **`test_graph_hitl.py` (5 tests):** `/page` human approval UI checks, `/ask` streaming & interrupt pause without duplicate notices, `/ask/resume` `create` and `reject` decisions, and `404` handling for unknown `thread_id`.
 - **`test_ticket_workflow.py` (10 tests):** LangGraph HITL ticket creation & rejection workflows, jailbreak interrupt handling, `save_ticket` idempotency, and `GET /ticket` / `GET /tickets` endpoint schemas and status filters.
+- **`test_mcp.py` (8 tests):** FastMCP server configuration (`AI-DOC_ASSISTANT_MCP`), `search_tool` registration and JSON schema, argument delegation (`q`, `k`), serialized chunk output, empty results, and error propagation.
 - **`test_feedback.py` (10 tests):** Feedback creation (`Thumbs_up`/`Thumbs_down`), validation, optional comments, and retrieval endpoints.
 - **`test_db.py` (9 tests):** Health endpoints, file size limits, duplicate SHA256 detection (409 Conflict), file extension validation.
 - **`test_ingestion.py` (14 tests):** Text chunking, 800-char sizes with 100-char overlap, page tracking, PDF & DOCX extraction.
@@ -1258,6 +1266,26 @@ When an answer cannot be determined from the indexed documents or when an advers
 
 
 
+## 🔌 MCP Server (`mcp_server.py`)
+
+The backend provides a Model Context Protocol (MCP) server built with `FastMCP` (`AI-DOC_ASSISTANT_MCP`) so external AI assistants and MCP clients can search indexed documents directly.
+
+### Exposed Tool
+- **`search_tool(q: str, k: int = 5)`**: Searches relevant document chunks via `utils.retriever.search(q, k)` and returns ranked chunk dictionaries (`text`, `filename`, `page`, `score`).
+
+### Running the MCP Server (`stdio` transport)
+From the `backend/` directory:
+
+```bash
+uv run python mcp_server.py
+```
+
+Or inspect/test interactively with the MCP CLI:
+
+```bash
+uv run mcp dev mcp_server.py
+```
+
 ## 📦 Managing Dependencies with uv
 
 | Action | Command |
@@ -1291,6 +1319,8 @@ When an answer cannot be determined from the indexed documents or when an advers
 | Run ingestion tests | `uv run pytest test/test_ingestion.py -v` |
 
 | Run feedback tests | `uv run pytest test/test_feedback.py -v` |
+| Run MCP server tests | `uv run pytest test/test_mcp.py -v` |
+| Run MCP server (`stdio`) | `uv run python mcp_server.py` |
 | Run all tests | `uv run pytest -v` |
 
 ## 🔄 Git Workflow & Pull Request
@@ -1355,6 +1385,7 @@ Never commit actual database passwords or other secrets.
 - [x] Automated unit and integration test suite for feedback (`test/test_feedback.py`).
 - [x] Stateful LangGraph workflow (`utils/graph.py`) with PostgreSQL checkpointing (`app.state.graph`).
 - [x] Human-in-the-loop ticket approval (`Create` / `Reject`) in `/page` and `POST /ask/resume` (`test/test_graph_hitl.py`, `test/test_ticket_workflow.py`).
+- [x] Model Context Protocol (MCP) server exposing `search_tool` (`mcp_server.py`, `test/test_mcp.py`).
 
 - [ ] Authentication and authorization.
 

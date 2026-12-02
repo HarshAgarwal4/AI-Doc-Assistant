@@ -94,7 +94,7 @@ def test_ask_endpoint_blocks_malicious_script_only_prompt():
 
 @patch("main.generate")
 def test_ask_endpoint_sanitizes_injection_and_streams(mock_generate):
-    async def fake_generate(question, provider):
+    async def fake_generate(question, provider, **_kwargs):
         yield "event: token\ndata: {\"text\": \"Python is a programming language.\"}\n\n"
 
     mock_generate.side_effect = fake_generate

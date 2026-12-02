@@ -66,9 +66,11 @@ A high-performance document management API built with **FastAPI, Pydantic v2, SQ
 
   - **Ready Filter:** Queries only chunks from fully processed (`ready`) documents.
 
-- **Streaming Retrieval-Augmented Generation (RAG - `POST /ask`):**
+- **Streaming Retrieval-Augmented Generation (RAG - `POST /ask` & `POST /ask/resume`):**
 
-  - **Server-Sent Events (SSE) Streaming:** Real-time token streaming (`event: token`) followed by persistence confirmation (`event: saved`).
+  - **LangGraph Stateful Workflow (`utils/graph.py`):** Orchestrates security classification, retrieval, LLM token streaming, and human-in-the-loop ticket escalation with PostgreSQL checkpointing (`AsyncPostgresSaverAdapter` on `app.state.graph`).
+
+  - **Server-Sent Events (SSE) Streaming:** Real-time token streaming (`event: token`), database persistence (`event: saved`), human approval prompts (`event: interrupt`), and ticket resolution updates (`event: ticket_action`).
 
   - **Multi-Provider Support:** Google Gemini (`gemini-3.5-flash-lite`), Groq (`gpt-oss-120b`), Mistral AI (`ministral-3b-2512`), and local Ollama (`llama3.2:1b`).
 
@@ -80,13 +82,13 @@ A high-performance document management API built with **FastAPI, Pydantic v2, SQ
 
 - **Multi-Layered Security & Jailbreak Defense:**
 
-  - **ML-Based Classification (`backend/ML/`):** Dual-model ensemble (Linear SVM + Multinomial Naive Bayes with TF-IDF) trained on `rag_security_training.csv` to classify prompts before retrieval. Adversarial queries immediately yield `"I don't know."` at zero token cost.
+  - **ML-Based Classification (`backend/ML/`):** Dual-model ensemble (Linear SVM + Multinomial Naive Bayes with TF-IDF) trained on `rag_security_training.csv` to classify prompts before retrieval. Adversarial queries skip the LLM, emit `"I don't know. Are you willing to generate ticket"`, and pause for human ticket approval at zero token cost.
 
   - **Rule-Based Sanitizer (`utils/prompt_parser.py`):** Filters out malicious HTML/XML script tags, zero-width characters, LLM control tokens, instruction resets, roleplay overrides (`DAN`, `developer mode`), and JSON chat continuation attacks.
 
 - **Interactive Streaming Playground (`GET /page`):**
 
-  - Browser-based playground for testing document Q&A, switching LLM providers on the fly, aborting in-flight streams, and viewing live performance metrics.
+  - Browser-based playground for testing document Q&A, switching LLM providers on the fly, aborting in-flight streams, handling human approval (`Create` / `Reject`) prompts for support tickets, submitting thumbs-up/down feedback, and viewing live performance metrics.
 
 - **Comprehensive RAG Evaluation with RAGAS:**
 
@@ -103,6 +105,17 @@ A high-performance document management API built with **FastAPI, Pydantic v2, SQ
   - **Feedback Ingestion (`POST /feedback`):** Allows users to rate generated responses with `"Thumbs_up"` or `"Thumbs_down"` and add optional comments linked directly to `llm_calls.id`.
   - **Feedback Retrieval (`GET /feedback` & `GET /feedbacks`):** Returns all historical feedback ratings with linked call IDs and timestamps.
   - **Interactive In-Browser Voting (`GET /page`):** Displays interactive thumbs-up and thumbs-down buttons directly under completed responses and gives immediate visual confirmation upon save.
+
+- **Human-in-the-Loop Support Ticket & Escalation System (`/ask/resume` & `/ticket`):**
+  - **LangGraph Interrupt Workflow:** When a query is flagged by the security classifier or the answer is not found in the retrieved context, `create_ticket_node` pauses execution via `interrupt(...)` and streams `event: interrupt` with a `thread_id` and reason.
+  - **Explicit Human Approval (`Create` / `Reject`):** Users approve (`create`) or reject (`reject`) ticket creation in `/page` or via `POST /ask/resume`, resuming the checkpointed thread via `Command(resume={"action": ...})` and streaming `event: ticket_action`.
+  - **PostgreSQL Checkpointing:** Graph state across interrupts and resumes is persisted in PostgreSQL via `AsyncPostgresSaverAdapter` (`PostgresSaver`).
+  - **Ticket Retrieval API (`GET /ticket` & `GET /tickets`):** Returns all logged support tickets with query details, reasons, resolution status (`pending`, `resolved`, `closed`), and timestamps.
+  - **Duplicate Prevention:** Idempotent `save_ticket` creation prevents duplicate records for the same LLM call response ID.
+
+- **Model Context Protocol (MCP) Server (`mcp_server.py`):**
+  - **FastMCP Integration:** Exposes the `AI-DOC_ASSISTANT_MCP` server (`json_response=True`) over `stdio` transport (`mcp.run(transport="stdio")`).
+  - **Semantic Search Tool (`search_tool`):** Exposes `search_tool(q: str, k: int = 5)` backed by `utils.retriever.search` so MCP-compatible AI clients can query indexed document chunks directly.
 
 ## 📁 Project Structure
 
@@ -122,10 +135,14 @@ AI Doc Assistant/
     ├── pyproject.toml
     ├── uv.lock
     ├── main.py
+    ├── mcp_server.py
     ├── linear_svm_model.pkl
     ├── naive_bayes_model.pkl
     ├── tfidf_vectorizer.pkl
-    ├── rag_security_training.csv
+    ├── prompt_injection.csv
+    ├── clean_prompt_injection.csv
+    ├── model_comparison.csv
+    ├── rag_security_test.csv
     ├── rag_eval_questions.json
     ├── test_questions.json
     ├── rag_testes_questions.json
@@ -140,9 +157,12 @@ AI Doc Assistant/
     │       ├── chunkModel.py
     │       ├── resumeModel.py
     │       ├── llm.py
-    │       └── feedback.py
+    │       ├── feedback.py
+    │       └── ticket.py
     ├── database/
     │   └── database.py
+    ├── tools/
+    │   └── ticket.py
     ├── utils/
     │   ├── chunking.py
     │   ├── embedding.py
@@ -152,6 +172,7 @@ AI Doc Assistant/
     │   ├── prompt_parser.py
     │   ├── retry.py
     │   ├── logger.py
+    │   ├── graph.py
     │   ├── llm.py
     │   ├── resume.py
     │   ├── rag_eval_generator.py
@@ -166,9 +187,12 @@ AI Doc Assistant/
     │   ├── test_ingestion.py
     │   ├── test_retriever.py
     │   ├── test_ask.py
+    │   ├── test_graph_hitl.py
+    │   ├── test_mcp.py
     │   ├── test_prompt_parser.py
     │   ├── test_resume.py
-    │   └── test_feedback.py
+    │   ├── test_feedback.py
+    │   └── test_ticket_workflow.py
     └── uploads/
 ```
 
@@ -526,43 +550,36 @@ These hostnames refer to different network environments. The Compose configurati
 
 ## 🧪 Running Tests
 
-Run the test suite from the `backend/` directory:
+Run the full test suite (105 test cases across 10 test suites) from the `backend/` directory:
 
 ```bash
-
-uv run python -m pytest Tests/ -v
-
+uv run pytest test/ -v
 ```
 
-To run a particular test file:
+To run an individual test suite:
 
 ```bash
-
-uv run python -m pytest Tests/tests.py -v
-
+uv run pytest test/test_graph_hitl.py -v
+uv run pytest test/test_ticket_workflow.py -v
+uv run pytest test/test_mcp.py -v
+uv run pytest test/test_ask.py -v
+uv run pytest test/test_feedback.py -v
 ```
 
-Tests should be able to use SQLite where appropriate, without requiring a PostgreSQL server to be running.
+Tests use an in-memory SQLite database via StaticPool (and `InMemorySaver` for graph tests), executing completely isolated without requiring a live PostgreSQL instance.
 
-### Test coverage
+### Test Suites Breakdown (105 Tests across 10 Suites)
 
-- API health check.
-
-- Successful document uploads.
-
-- Unsupported file format rejection.
-
-- Maximum file size enforcement.
-
-- Empty file rejection.
-
-- Document listing.
-
-- Document metadata persistence.
-
-- Database model and CRUD behavior.
-
-For database-dependent tests, configure a separate SQLite engine or override the database dependency so tests do not modify your development PostgreSQL database.
+- **`test_ask.py` (15 tests):** LangGraph SSE streaming (`token`, `saved`, `interrupt`), LLM rate-limit (429) & timeout retries, input validation, citation prompt formats, and ML adversarial prompt detection.
+- **`test_graph_hitl.py` (5 tests):** `/page` human approval UI checks, `/ask` streaming & interrupt pause without duplicate notices, `/ask/resume` `create` and `reject` decisions, and `404` handling for unknown `thread_id`.
+- **`test_ticket_workflow.py` (10 tests):** LangGraph HITL ticket creation & rejection workflows, jailbreak interrupt handling, `save_ticket` idempotency, and `GET /ticket` / `GET /tickets` endpoint schemas and status filters.
+- **`test_mcp.py` (8 tests):** FastMCP server configuration (`AI-DOC_ASSISTANT_MCP`), `search_tool` registration and JSON schema, argument delegation (`q`, `k`), serialized chunk output, empty results, and error propagation.
+- **`test_feedback.py` (10 tests):** Feedback creation (`Thumbs_up`/`Thumbs_down`), validation, optional comments, and retrieval endpoints.
+- **`test_db.py` (9 tests):** Health endpoints, file size limits, duplicate SHA256 detection (409 Conflict), file extension validation.
+- **`test_ingestion.py` (14 tests):** Text chunking, 800-char sizes with 100-char overlap, page tracking, PDF & DOCX extraction.
+- **`test_prompt_parser.py` (12 tests):** Prompt sanitization, HTML/XML tag removal, control token stripping, jailbreak pattern neutralization.
+- **`test_resume.py` (12 tests):** Resume extraction from PDF, DOCX, TXT, structured JSON validation, and error recovery retries.
+- **`test_retriever.py` (10 tests):** Semantic retrieval queries, top-k ranking, ready-state filtering, and database synchronization.
 
 ## 📡 API Reference
 
@@ -724,9 +741,9 @@ Example response:
 
 ```
 
-### 5. Ask Questions with Streaming RAG (`POST /ask`)
+### 5. Ask Questions with Streaming RAG (`POST /ask` & `POST /ask/resume`)
 
-Streams real-time answers grounded strictly in retrieved document context via Server-Sent Events (SSE).
+Streams real-time answers grounded strictly in retrieved document context via LangGraph (`utils/graph.py`) and Server-Sent Events (SSE), pausing for human approval when a support ticket may be needed.
 
 | Property | Value |
 
@@ -734,13 +751,13 @@ Streams real-time answers grounded strictly in retrieved document context via Se
 
 | Method | `POST` |
 
-| Endpoint | `/ask` |
+| Endpoint | `/ask` (start) / `/ask/resume` (human approval) |
 
 | Content type | `application/json` |
 
 | Response type | `text/event-stream` |
 
-**Request Body:**
+**`/ask` Request Body:**
 
 ```json
 
@@ -758,19 +775,17 @@ Streams real-time answers grounded strictly in retrieved document context via Se
 
 **Event Stream Workflow:**
 
-1. **Security Classification:** The raw question is classified by `detect_with_both` (SVM + Naive Bayes). If flagged as an adversarial jailbreak or prompt injection, it immediately streams `"I don't know."` and exits without invoking the LLM.
+1. **Security Classification (`answer_node`):** The question is classified by `detect_with_both` (SVM + Naive Bayes). If flagged as adversarial, it streams `"I don't know. Are you willing to generate ticket"`, saves the `LLMCall` record, emits `event: saved`, and routes to `create_ticket_node`.
 
-2. **Prompt Normalization:** Benign queries are parsed via `parse_prompt()` to strip dangerous script tags and delimiters.
+2. **Prompt Normalization & Retrieval:** Benign queries are sanitized via `parse_prompt()` and top chunks are retrieved from PostgreSQL via vector similarity search.
 
-3. **Context Retrieval:** Top chunks are retrieved from PostgreSQL via vector similarity search.
-
-4. **Token Streaming:** Emits `event: token` containing delta text:
+3. **Token Streaming:** Emits `event: token` containing delta text:
 
    ```text
    event: token
    data: {"text": "The company reported..."}
    ```
-5. **Database Audit & Persistence:** Emits `event: saved` after committing the call to the `LLMCall` table:
+4. **Database Audit & Persistence:** Emits `event: saved` after committing the call to the `LLMCall` table:
    ```text
    event: saved
    data: {
@@ -782,8 +797,42 @@ Streams real-time answers grounded strictly in retrieved document context via Se
      "cost_usd": 0.000238
    }
    ```
+5. **Human Approval Interrupt (when unanswered or flagged):** `create_ticket_node` pauses execution via `interrupt(...)` and emits `event: interrupt` with the persisted `thread_id`:
+   ```text
+   event: interrupt
+   data: {
+     "thread_id": "9b1deb4d-...",
+     "question": "...",
+     "reason": "Answer not found in provided context",
+     "context": "..."
+   }
+   ```
+
+**`/ask/resume` Request Body (Human Approval):**
+
+```json
+{
+  "thread_id": "9b1deb4d-...",
+  "action": "create"
+}
+```
+
+*Allowed `action` values:* `"create"` or `"reject"`. Resumes the checkpointed thread and emits `event: ticket_action`:
+
+```text
+event: ticket_action
+data: {
+  "status": "created",
+  "ticket_id": "bc71e70a-...",
+  "resp_id": "c1f7b02e-...",
+  "query": "...",
+  "reason": "Answer not found in provided context",
+  "description": "Answer not found in provided context"
+}
+```
+
 ### 6. Interactive Streaming Playground (`GET /page`)
-Returns a responsive, browser-ready UI (`http://localhost:5000/page`) to test streaming queries, switch LLM providers, abort active requests in real-time, and inspect request latency and database IDs.
+Returns a responsive, browser-ready UI (`http://localhost:8000/page`) to test streaming queries, switch LLM providers, abort active requests in real-time, respond to human approval prompts (**Create** / **Reject** support tickets), submit thumbs-up/down feedback, and inspect request latency and database IDs.
 ### 7. Get Document Chunks (`GET /chunks/{id}`)
 Retrieves all extracted chunks and metadata for a specific document ID.
 ```bash
@@ -1182,7 +1231,60 @@ Collect, track, and evaluate user satisfaction on RAG-generated answers.
   ]
   ```
 
+## 🎫 Support Ticket & Escalation API (`/ticket`)
 
+When an answer cannot be determined from the indexed documents or when an adversarial query is detected, the LangGraph workflow pauses for human approval (`create` or `reject`) before saving a support ticket in PostgreSQL linked to the originating LLM call record (`llm_calls.id`).
+
+### Ticket Creation Workflow (LangGraph HITL)
+1. **Initial Call (`answer_node`):** Creates an initial `LLMCall` record (`response_id`) in PostgreSQL.
+2. **Security Check (`ML/predict.py`):** If classified as malicious, skips the LLM, streams `"I don't know. Are you willing to generate ticket"`, saves the `LLMCall` record, and routes to `create_ticket_node` with reason `"Query flagged by security classification"`.
+3. **RAG Retrieval & Generation:** If benign, retrieves context chunks and streams the LLM response. If `"i don't know"` is returned or output is empty, routes to `create_ticket_node` with reason `"Answer not found in provided context"`.
+4. **Human Approval Interrupt (`create_ticket_node`):** Pauses execution with `interrupt(...)` and streams `event: interrupt` containing `thread_id`, `question`, `reason`, and `context`.
+5. **Resume (`POST /ask/resume`):** Resumes the PostgreSQL-checkpointed thread via `Command(resume={"action": action})`:
+   - **`action: "create"`:** Calls `save_ticket` (idempotent per `resp_id`) and streams `event: ticket_action` with `status: "created"` and `ticket_id`.
+   - **`action: "reject"`:** Skips ticket creation and streams `event: ticket_action` with `status: "rejected"`.
+
+### Endpoints
+
+#### 1. Get All Tickets
+- **Method:** `GET /ticket` (or `GET /tickets`)
+- **Status Code:** `200 OK`
+- **Response Body:**
+  ```json
+  [
+    {
+      "id": "bc71e70a-8937-402f-876e-a161dca9cef6",
+      "resp_id": "07d020e0-a8e5-4315-b47e-ab5c1b4fc77f",
+      "query": "What is the quantum state of X?",
+      "description": "The provided document context does not contain information about the quantum state of X.",
+      "status": "pending",
+      "created_at": "2026-11-25T04:21:25.000Z",
+      "updated_at": "2026-11-25T04:21:25.000Z"
+    }
+  ]
+  ```
+
+
+
+## 🔌 MCP Server (`mcp_server.py`)
+
+The backend provides a Model Context Protocol (MCP) server built with `FastMCP` (`AI-DOC_ASSISTANT_MCP`) so external AI assistants and MCP clients can search indexed documents directly.
+
+### Exposed Tool
+- **`search_tool(q: str, k: int = 5)`**: Searches relevant document chunks via `utils.retriever.search(q, k)` and returns ranked chunk dictionaries (`text`, `filename`, `page`, `score`).
+
+### Running the MCP Server (`stdio` transport)
+From the `backend/` directory:
+
+```bash
+uv run python mcp_server.py
+```
+
+Or inspect/test interactively with the MCP CLI:
+
+```bash
+uv run mcp dev mcp_server.py
+```
 
 ## 📦 Managing Dependencies with uv
 
@@ -1217,6 +1319,8 @@ Collect, track, and evaluate user satisfaction on RAG-generated answers.
 | Run ingestion tests | `uv run pytest test/test_ingestion.py -v` |
 
 | Run feedback tests | `uv run pytest test/test_feedback.py -v` |
+| Run MCP server tests | `uv run pytest test/test_mcp.py -v` |
+| Run MCP server (`stdio`) | `uv run python mcp_server.py` |
 | Run all tests | `uv run pytest -v` |
 
 ## 🔄 Git Workflow & Pull Request
@@ -1279,6 +1383,9 @@ Never commit actual database passwords or other secrets.
 - [x] User feedback collection & API endpoints (`POST /feedback` & `GET /feedback`).
 - [x] In-browser thumbs up/down voting in playground (`GET /page`).
 - [x] Automated unit and integration test suite for feedback (`test/test_feedback.py`).
+- [x] Stateful LangGraph workflow (`utils/graph.py`) with PostgreSQL checkpointing (`app.state.graph`).
+- [x] Human-in-the-loop ticket approval (`Create` / `Reject`) in `/page` and `POST /ask/resume` (`test/test_graph_hitl.py`, `test/test_ticket_workflow.py`).
+- [x] Model Context Protocol (MCP) server exposing `search_tool` (`mcp_server.py`, `test/test_mcp.py`).
 
 - [ ] Authentication and authorization.
 

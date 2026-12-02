@@ -25,6 +25,9 @@ def retry(max_retry=3, base_delay=1):
 
                     return
 
+                except HTTPException:
+                    raise
+
                 except (TimeoutError, httpx.TimeoutException) as e:
                     logger.warning("Request timed out!")
                     last_error = e
